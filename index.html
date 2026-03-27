@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>三線閃避跑酷（Canvas）</title>
+    <style>
+      :root {
+        --bg: #222;
+        --panel: #111;
+        --text: #eaeaea;
+      }
+      html,
+      body {
+        height: 100%;
+      }
+      body {
+        margin: 0;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        min-height: 100vh;
+        background: #111;
+        color: var(--text);
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, "Noto Sans TC",
+          "PingFang TC", "Microsoft JhengHei", sans-serif;
+      }
+      .wrap {
+        display: grid;
+        gap: 10px;
+        justify-items: center;
+        width: min(900px, 100vw);
+        padding: 12px;
+        box-sizing: border-box;
+      }
+      canvas {
+        width: 800px;
+        height: 400px;
+        max-width: 100%;
+        max-height: 100vh;
+        object-fit: contain;
+        background: var(--bg);
+        border-radius: 8px;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+        touch-action: none; /* 避免手機滑動造成頁面滾動/縮放手勢 */
+      }
+      .hint {
+        font-size: 13px;
+        opacity: 0.8;
+      }
+      code {
+        background: rgba(255, 255, 255, 0.06);
+        padding: 2px 6px;
+        border-radius: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <canvas id="game" width="800" height="400"></canvas>
+      <div class="hint">請把 <code>player_run.png</code> 放在同一資料夾。</div>
+    </div>
+
+    <script>
+      "use strict";
+
+      /** Canvas 設定 */
+      const canvas = document.getElementById("game");
+      const ctx = canvas.getContext("2d");
+
+      const WIDTH = 800;
+      const HEIGHT = 400;
+      const BG = "#222"; // 深灰背景
+
+      /** 三條跑道的 Y 軸中心 */
+      const LANES = [100, 200, 300];
+      const LANE_SEPARATORS = [(LANES[0] + LANES[1]) / 2, (LANES[1] + LANES[2]) / 2]; // 150, 250
+
+      /** 角色設定 */
+      const player = {
+        x: 100,
+        laneIndex: 1, // 初始中道
+        y: LANES[1],
+        targetY: LANES[1],
+        frameIndex: 0,
+        frameCount: 4,
+        fps: 10, // 動畫每秒幀數
+      };
+
+      /** 載入精靈圖（4 幀水平排列） */
+      const sprite = new Image();
+      sprite.src = "player_run.png";
+
+      /** 載入熊貓精靈圖（4 幀水平排列） */
+      const pandaImg = new Image();
+      pandaImg.src = "panda_run.png";
+      const PANDA_FRAME_COUNT = 4;
+      let pandaSpriteWidth = 0;
+      let pandaSpriteHeight = 0;
+      pandaImg.addEventListener("load", () => {
+        pandaSpriteWidth = pandaImg.naturalWidth / PANDA_FRAME_COUNT;
+        pandaSpriteHeight = pandaImg.naturalHeight;
+      });
+
+      /** 載入背景圖（無限滾動） */
+      const bgImg = new Image();
+      bgImg.src = "bg.png";
+      let bgX = 0;
+      const BG_SPEED_RATIO = 0.5; // (選用) 背景速度 = currentSpeed * ratio
+
+      /** 載入開始封面圖 */
+      const coverImg = new Image();
+      coverImg.src = "game-cover.png";
+
+      /** 遊戲狀態管理 */
+      let gameState = "START"; // START | PLAYING | GAMEOVER
+
+      let lastTs = 0;
+      let animAcc = 0;
+      let rafId = 0;
+      let gameFrame = 0;
+      const staggerFrames = 6; // 數字越大，熊貓動畫越慢
+
+      /** 計分 */
+      let score = 0;
+      const SCORE_PER_SEC = 100;
+
+      /** 角色視覺縮放 */
+      const PLAYER_SCALE = 0.5;
+
+      /** 換道過渡（可調整；想要瞬間切換就把此值設為 1） */
+      const LANE_LERP_STRENGTH = 18; // 越大越快貼近 targetY
+
+      /** 障礙物系統 */
+      const obstacles = [];
+      // 熊貓視覺大小（放大約 3 倍，接近主角大小）
+      const PANDA_TARGET_H = 150;
+      const PANDA_TARGET_W = 150;
+      const PANDA_FLIP_X = true; // 若 panda_run.png 原圖是朝右跑，保持 true 讓它面向主角（向左）
+      const PANDA_HITBOX_INSET_X = 18;
+      const PANDA_HITBOX_INSET_Y = 14;
+
+      /** 動態難度（依分數逐步提升） */
+      let baseSpeed = 5;
+      const MAX_SPEED = 15;
+      let baseSpawnFrames = 100;
+      const MIN_SPAWN_FRAMES = 30;
+      let spawnAccFrames = 0;
+
+      // 跑道分隔線（已移除視覺繪製）；保留跑道座標供邏輯使用
+
+      function randInt(min, max) {
+        return Math.floor(Math.random() * (max - min + 1)) + min;
+      }
+
+      function clamp(n, min, max) {
+        return Math.max(min, Math.min(max, n));
+      }
+
+      function resetGame() {
+        // 玩家
+        player.laneIndex = 1;
+        player.y = LANES[1];
+        player.targetY = LANES[1];
+        player.frameIndex = 0;
+
+        // 系統變數
+        obstacles.length = 0;
+        spawnAccFrames = 0;
+        animAcc = 0;
+        lastTs = 0;
+        score = 0;
+        gameFrame = 0;
+        bgX = 0;
+      }
+
+      function changeLane(delta) {
+        const next = clamp(player.laneIndex + delta, 0, LANES.length - 1);
+        if (next === player.laneIndex) return;
+        player.laneIndex = next;
+        player.targetY = LANES[player.laneIndex];
+      }
+
+      // 手機觸控（Robust Touch Handling）
+      let touchStartY = 0;
+      let touchEndY = 0;
+      const SWIPE_THRESHOLD = 30;
+
+      window.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.key === "Enter" && gameState === "GAMEOVER") {
+            e.preventDefault();
+            resetGame();
+            gameState = "PLAYING";
+            return;
+          }
+          if (gameState !== "PLAYING") return;
+          if (e.key === "ArrowUp") {
+            e.preventDefault();
+            changeLane(-1);
+          } else if (e.key === "ArrowDown") {
+            e.preventDefault();
+            changeLane(1);
+          }
+        },
+        { passive: false }
+      );
+
+      canvas.addEventListener("click", () => {
+        if (gameState !== "START") return;
+        resetGame();
+        gameState = "PLAYING";
+      });
+
+      canvas.addEventListener(
+        "touchstart",
+        (e) => {
+          e.preventDefault();
+          if (!e.touches || !e.touches.length) return;
+          touchStartY = e.touches[0].clientY;
+        },
+        { passive: false }
+      );
+
+      canvas.addEventListener(
+        "touchmove",
+        (e) => {
+          // 唯一目的：阻止頁面捲動干擾滑動操作
+          e.preventDefault();
+        },
+        { passive: false }
+      );
+
+      canvas.addEventListener(
+        "touchend",
+        (e) => {
+          e.preventDefault();
+          if (!e.changedTouches || !e.changedTouches.length) return;
+          touchEndY = e.changedTouches[0].clientY;
+          const deltaY = touchEndY - touchStartY;
+
+          if (gameState === "PLAYING") {
+            if (deltaY < -SWIPE_THRESHOLD) changeLane(-1); // 上滑
+            else if (deltaY > SWIPE_THRESHOLD) changeLane(1); // 下滑
+            return;
+          }
+
+          // Tap：開始 / 重開
+          if (Math.abs(deltaY) <= SWIPE_THRESHOLD) {
+            if (gameState === "START") {
+              resetGame();
+              gameState = "PLAYING";
+            } else if (gameState === "GAMEOVER") {
+              resetGame();
+              gameState = "PLAYING";
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      function clearBackground() {
+        ctx.fillStyle = BG;
+        ctx.fillRect(0, 0, WIDTH, HEIGHT);
+      }
+
+      function drawBackground() {
+        if (bgImg.complete && bgImg.naturalWidth) {
+          // 雙圖拼接法：無縫循環
+          ctx.drawImage(bgImg, bgX, 0, WIDTH, HEIGHT);
+          ctx.drawImage(bgImg, bgX + WIDTH, 0, WIDTH, HEIGHT);
+        } else {
+          // 後備：沒載入就用純色
+          clearBackground();
+        }
+      }
+
+      function drawObstacles() {
+        ctx.save();
+        const hasPanda = pandaImg.complete && pandaImg.naturalWidth;
+
+        // 以「目標 50x50」為主；若圖片比例不同，優先用高度推算寬度
+        let destH = PANDA_TARGET_H;
+        let destW = PANDA_TARGET_W;
+        if (hasPanda && pandaSpriteWidth && pandaSpriteHeight) {
+          const scale = PANDA_TARGET_H / pandaSpriteHeight;
+          destH = pandaSpriteHeight * scale;
+          destW = pandaSpriteWidth * scale;
+        }
+
+        const frameIndex =
+          hasPanda && pandaSpriteWidth
+            ? Math.floor(gameFrame / staggerFrames) % PANDA_FRAME_COUNT
+            : 0;
+        const sx = frameIndex * (pandaSpriteWidth || 0);
+        const sy = 0;
+
+        for (const ob of obstacles) {
+          const dx = ob.x;
+          const dy = ob.yCenter - destH / 2;
+          const cx = dx + destW / 2;
+          const cy = ob.yCenter;
+
+          if (hasPanda && pandaSpriteWidth && pandaSpriteHeight) {
+            if (PANDA_FLIP_X) {
+              ctx.save();
+              // 依照需求：移到中心點後水平翻轉，再以中心點繪製
+              ctx.translate(cx, cy);
+              ctx.scale(-1, 1);
+              ctx.imageSmoothingEnabled = true;
+              ctx.drawImage(
+                pandaImg,
+                sx,
+                sy,
+                pandaSpriteWidth,
+                pandaSpriteHeight,
+                -destW / 2,
+                -destH / 2,
+                destW,
+                destH
+              );
+              ctx.restore();
+            } else {
+              ctx.imageSmoothingEnabled = true;
+              ctx.drawImage(
+                pandaImg,
+                sx,
+                sy,
+                pandaSpriteWidth,
+                pandaSpriteHeight,
+                dx,
+                dy,
+                destW,
+                destH
+              );
+            }
+          } else {
+            // panda 圖未載入時的後備顯示（避免全空白）
+            ctx.fillStyle = "#e74c3c";
+            ctx.fillRect(dx, dy, destW, destH);
+          }
+        }
+
+        ctx.restore();
+      }
+
+      function drawScore() {
+        ctx.save();
+        ctx.fillStyle = "rgba(255,255,255,0.95)";
+        ctx.font = "18px system-ui, -apple-system, Segoe UI, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(`SCORE: ${Math.floor(score)}`, 12, 10);
+        ctx.restore();
+      }
+
+      function drawGameOver() {
+        ctx.save();
+        // Overlay
+        ctx.fillStyle = "rgba(0, 0, 0, 0.6)";
+        ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+
+        const cx = WIDTH / 2;
+        const cy = HEIGHT / 2;
+
+        // 1) GAME OVER
+        ctx.fillStyle = "#e74c3c";
+        ctx.font = "bold 60px Arial, system-ui, -apple-system, Segoe UI, sans-serif";
+        ctx.fillText("GAME OVER", cx, cy - 60);
+
+        // 2) Final score
+        ctx.fillStyle = "rgba(255, 234, 0, 0.95)";
+        ctx.font = "bold 40px Arial, system-ui, -apple-system, Segoe UI, sans-serif";
+        ctx.fillText(`最終分數: ${Math.floor(score)}`, cx, cy + 4);
+
+        // 3) Restart hint
+        ctx.fillStyle = "rgba(255,255,255,0.92)";
+        ctx.font = "20px Arial, system-ui, -apple-system, Segoe UI, sans-serif";
+        ctx.fillText("點擊畫面或按 Enter 重新開始", cx, cy + 60);
+        ctx.restore();
+      }
+
+      function drawStartScreen() {
+        ctx.save();
+        if (coverImg.complete && coverImg.naturalWidth) {
+          ctx.drawImage(coverImg, 0, 0, WIDTH, HEIGHT);
+        } else {
+          clearBackground();
+        }
+
+        ctx.fillStyle = "rgba(255,255,255,0.95)";
+        ctx.font = "bold 28px system-ui, -apple-system, Segoe UI, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.restore();
+      }
+
+      function getPlayerHitbox() {
+        if (!sprite.complete || !sprite.naturalWidth) return null;
+        const frameW = sprite.naturalWidth / player.frameCount;
+        const frameH = sprite.naturalHeight;
+        const destW = frameW * PLAYER_SCALE;
+        const destH = frameH * PLAYER_SCALE;
+
+        const dx = player.x;
+        const dy = player.y - destH / 2;
+
+        // 固定像素內縮，避免「看起來在別道」卻仍擦撞
+        const insetX = 20;
+        const insetY = 10;
+        const w = Math.max(1, destW - insetX * 2);
+        const h = Math.max(1, destH - insetY * 2);
+        return {
+          x: dx + insetX,
+          y: dy + insetY,
+          w,
+          h,
+        };
+      }
+
+      function aabbIntersects(a, b) {
+        return (
+          a.x < b.x + b.w &&
+          a.x + a.w > b.x &&
+          a.y < b.y + b.h &&
+          a.y + a.h > b.y
+        );
+      }
+
+      function drawLoadingText() {
+        ctx.save();
+        ctx.fillStyle = "rgba(255,255,255,0.85)";
+        ctx.font = "16px system-ui, -apple-system, Segoe UI, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("載入 player_run.png 中…", WIDTH / 2, HEIGHT / 2);
+        ctx.restore();
+      }
+
+      function drawPlayer() {
+        if (!sprite.complete || !sprite.naturalWidth) return;
+
+        const frameW = sprite.naturalWidth / player.frameCount;
+        const frameH = sprite.naturalHeight;
+        const sx = Math.floor(player.frameIndex) * frameW;
+        const sy = 0;
+
+        const yCenter = player.y;
+        const dx = player.x;
+        const destW = frameW * PLAYER_SCALE;
+        const destH = frameH * PLAYER_SCALE;
+        const dy = yCenter - destH / 2;
+
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(sprite, sx, sy, frameW, frameH, dx, dy, destW, destH);
+      }
+
+      /** 主迴圈 */
+      function loop(ts) {
+        const dt = Math.min(0.05, (ts - lastTs) / 1000 || 0); // 秒
+        lastTs = ts;
+
+        ctx.clearRect(0, 0, WIDTH, HEIGHT);
+        if (gameState === "START") {
+          drawStartScreen();
+          rafId = requestAnimationFrame(loop);
+          return;
+        }
+
+        const dtFrames = dt * 60; // 用「幀」概念（60fps）來更新視覺速度
+
+        // PLAYING 才更新所有邏輯；GAMEOVER 則停在最後一幀畫面
+        if (gameState === "PLAYING") {
+          // 動態難度：分數越高 → 越快、生成越密
+          const currentSpeed = Math.min(baseSpeed + score * 0.005, MAX_SPEED);
+          const currentSpawnInterval = Math.max(
+            baseSpawnFrames - score * 0.05,
+            MIN_SPAWN_FRAMES
+          );
+
+          // 背景滾動（Seamless Looping）
+          bgX -= currentSpeed * BG_SPEED_RATIO * dtFrames;
+          if (bgX <= -WIDTH) bgX = 0;
+
+          // 計分
+          score += dt * SCORE_PER_SEC;
+
+          // 更新換道（平滑過渡）
+          // 以指數式貼近，確保不同 FPS 下感覺一致：factor = 1 - exp(-k*dt)
+          const factor = 1 - Math.exp(-LANE_LERP_STRENGTH * dt);
+          player.y += (player.targetY - player.y) * factor;
+
+          // 更新動畫
+          animAcc += dt;
+          const frameDuration = 1 / player.fps;
+          while (animAcc >= frameDuration) {
+            animAcc -= frameDuration;
+            player.frameIndex = (player.frameIndex + 1) % player.frameCount;
+          }
+
+          // 更新障礙物（生成 / 移動 / 回收）
+          gameFrame += dtFrames;
+          spawnAccFrames += dtFrames;
+          while (spawnAccFrames >= currentSpawnInterval) {
+            spawnAccFrames -= currentSpawnInterval;
+            const laneIndex = randInt(0, LANES.length - 1);
+            obstacles.push({
+              x: WIDTH,
+              yCenter: LANES[laneIndex],
+            });
+          }
+        }
+
+        // 計算熊貓的當前繪製尺寸（用來回收與碰撞）
+        const hasPanda = pandaImg.complete && pandaImg.naturalWidth;
+        let pandaDestH = PANDA_TARGET_H;
+        let pandaDestW = PANDA_TARGET_W;
+        if (hasPanda && pandaSpriteWidth && pandaSpriteHeight) {
+          const scale = PANDA_TARGET_H / pandaSpriteHeight;
+          pandaDestH = pandaSpriteHeight * scale;
+          pandaDestW = pandaSpriteWidth * scale;
+        }
+
+        if (gameState === "PLAYING") {
+          const currentSpeed = Math.min(baseSpeed + score * 0.005, MAX_SPEED);
+
+          for (let i = obstacles.length - 1; i >= 0; i--) {
+            const ob = obstacles[i];
+            ob.x -= currentSpeed * dtFrames;
+            if (ob.x + pandaDestW < 0) obstacles.splice(i, 1);
+          }
+
+          // 碰撞偵測（基於跑道 Lane-based）
+          const p = getPlayerHitbox();
+          if (p) {
+            const playerLaneY = LANES[player.laneIndex];
+            const LANE_EPSILON = 0.001;
+            for (const ob of obstacles) {
+              if (Math.abs(ob.yCenter - playerLaneY) > LANE_EPSILON) continue;
+
+              const dy = ob.yCenter - pandaDestH / 2;
+              const o = {
+                x: ob.x + PANDA_HITBOX_INSET_X,
+                y: dy + PANDA_HITBOX_INSET_Y,
+                w: Math.max(1, pandaDestW - PANDA_HITBOX_INSET_X * 2),
+                h: Math.max(1, pandaDestH - PANDA_HITBOX_INSET_Y * 2),
+              };
+
+              const xOverlap = p.x < o.x + o.w && p.x + p.w > o.x;
+              if (xOverlap) {
+                gameState = "GAMEOVER";
+                break;
+              }
+            }
+          }
+        }
+
+        // 繪製（背景必須最先畫）
+        drawBackground();
+        drawScore();
+        if (!sprite.complete || !sprite.naturalWidth) {
+          drawLoadingText();
+        } else {
+          drawObstacles();
+          drawPlayer();
+        }
+
+        if (gameState === "GAMEOVER") drawGameOver();
+
+        rafId = requestAnimationFrame(loop);
+      }
+
+      rafId = requestAnimationFrame(loop);
+    </script>
+  </body>
+</html>
